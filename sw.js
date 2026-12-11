@@ -1,4 +1,4 @@
-const CACHE = "piyamit-bell-v1";
+const CACHE = "piyamit-bell-v2";
 const FILES = [
   "./",
   "./index.html",
@@ -27,7 +27,12 @@ self.addEventListener("activate", (event) => {
 
 self.addEventListener("fetch", (event) => {
   if (event.request.method !== "GET") return;
+  // network first so updates show up right away; fall back to cache when offline
   event.respondWith(
-    caches.match(event.request).then((cached) => cached || fetch(event.request))
+    fetch(event.request).then((response) => {
+      const copy = response.clone();
+      caches.open(CACHE).then((cache) => cache.put(event.request, copy)).catch(() => {});
+      return response;
+    }).catch(() => caches.match(event.request).then((cached) => cached || caches.match("./index.html")))
   );
 });

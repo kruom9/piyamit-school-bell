@@ -48,7 +48,7 @@
     DAYS.forEach(function (day) {
       days[day.id] = { periods: subjects[day.id] ? dayTemplate(subjects[day.id]) : [], music: false };
     });
-    return { days: days, example: true, volume: 1 };
+    return { days: days, example: true, volume: 1, bellChoice: { end: "builtin", start: "builtin", lunch: "builtin" } };
   }
 
   let state = load();
@@ -81,6 +81,7 @@
         if (typeof parsed.days[day.id].music !== "boolean") parsed.days[day.id].music = false;
         if (!parsed.days[day.id].periods) parsed.days[day.id].periods = [];
       });
+      if (!parsed.bellChoice) parsed.bellChoice = { end: "builtin", start: "builtin", lunch: "builtin" };
       return parsed;
     } catch (error) {
       return fresh();
@@ -178,6 +179,166 @@
     })[0] || null;
   }
 
+
+  /* ---------- เสียงระฆังของครู (เก็บใน IndexedDB บนเครื่องนี้) ---------- */
+  const DB_NAME = "piyamit-bell-sounds";
+  const STORE = "sounds";
+  let customSounds = [];
+  let bellNote = "";
+  let bellAudio = new Audio();
+  const BUILTIN = [
+    { kind: "end", name: "เลิกคาบ" },
+    { kind: "start", name: "เริ่มคาบ" },
+    { kind: "lunch", name: "พักกลางวัน" }
+  ];
+
+  function openDB() {
+    return new Promise(function (resolve, reject) {
+      if (!window.indexedDB) { reject(new Error("no indexedDB")); return; }
+      const req = indexedDB.open(DB_NAME, 1);
+      req.onupgradeneeded = function () {
+        if (!req.result.objectStoreNames.contains(STORE)) req.result.createObjectStore(STORE, { keyPath: "id" });
+      };
+      req.onsuccess = function () { resolve(req.result); };
+      req.onerror = function () { reject(req.error); };
+    });
+  }
+  function dbAll() {
+    return openDB().then(function (db) {
+      return new Promise(function (resolve, reject) {
+        const req = db.transaction(STORE, "readonly").objectStore(STORE).getAll();
+        req.onsuccess = function () { resolve(req.result || []); };
+        req.onerror = function () { reject(req.error); };
+      });
+    });
+  }
+  function dbPut(item) {
+    return openDB().then(function (db) {
+      return new Promise(function (resolve, reject) {
+        const tx = db.transaction(STORE, "readwrite");
+        tx.objectStore(STORE).put(item);
+        tx.oncomplete = function () { resolve(); };
+        tx.onerror = function () { reject(tx.error); };
+      });
+    });
+  }
+  function dbDelete(id) {
+    return openDB().then(function (db) {
+      return new Promise(function (resolve, reject) {
+        const tx = db.transaction(STORE, "readwrite");
+        tx.objectStore(STORE).delete(id);
+        tx.oncomplete = function () { resolve(); };
+        tx.onerror = function () { reject(tx.error); };
+      });
+    });
+  }
+  function loadCustomSounds() {
+    return dbAll().then(function (items) {
+      customSounds.forEach(function (item) { URL.revokeObjectURL(item.url); });
+      customSounds = items.sort(function (a, b) { return (a.added || 0) - (b.added || 0); }).map(function (item) {
+        item.url = URL.createObjectURL(item.blob);
+        return item;
+      });
+    }).catch(function () {
+      bellNote = "เครื่องนี้บันทึกไฟล์เสียงไม่ได้ ไฟล์ที่เพิ่มจะหายเมื่อปิดหน้า";
+    });
+  }
+  function addSoundFiles(files) {
+    const list = Array.prototype.slice.call(files);
+    if (!list.length) return;
+    let chain = Promise.resolve();
+    list.forEach(function (file) {
+      chain = chain.then(function () {
+        const name = file.name.replace(/\.[^.]+$/, "") || "เสียงใหม่";
+        const item = { id: "c" + Date.now().toString(36) + rid(), name: name, blob: file, type: file.type || "", added: Date.now() };
+        return dbPut(item).catch(function () {
+          bellNote = "บันทึกไฟล์ลงเครื่องไม่สำเร็จ ไฟล์นี้จะหายเมื่อปิดหน้า";
+        }).then(function () {
+          item.url = URL.createObjectURL(file);
+          customSounds.push(item);
+        });
+      });
+    });
+    chain.then(function () { renderBells(); if (tab === "settings") render(); });
+  }
+  function removeCustomSound(id) {
+    dbDelete(id).catch(function () {}).then(function () {
+      customSounds = customSounds.filter(function (item) {
+        if (item.id === id) { URL.revokeObjectURL(item.url); return false; }
+        return true;
+      });
+      ["end", "start", "lunch"].forEach(function (kind) {
+        if (state.bellChoice[kind] === id) state.bellChoice[kind] = "builtin";
+      });
+      save();
+      renderBells();
+      if (tab === "settings") render();
+    });
+  }
+  function findCustom(id) {
+    return customSounds.filter(function (item) { return item.id === id; })[0] || null;
+  }
+  function ensureAudio() {
+    const AC = window.AudioContext || window.webkitAudioContext;
+    if (!AC) return Promise.resolve();
+    audioCtx = audioCtx || new AC();
+    if (audioCtx.state === "suspended") return audioCtx.resume().catch(function () {});
+    return Promise.resolve();
+  }
+  function playCustom(item) {
+    duck(true);
+    try { bellAudio.pause(); } catch (error) {}
+    bellAudio = new Audio(item.url);
+    bellAudio.volume = state.volume;
+    const done = bellAudio.play();
+    const release = function () { setTimeout(function () { duck(false); }, 300); };
+    bellAudio.onended = release;
+    if (done && done.catch) done.catch(function () { bellNote = "เล่นไฟล์เสียงนี้ไม่ได้ ลองใช้ไฟล์ mp3, m4a หรือ wav"; renderBells(); release(); });
+  }
+  /* เล่นระฆังตามชนิด โดยใช้เสียงที่ครูเลือกไว้ (เสียงในตัว หรือไฟล์ของครู) */
+  function playBell(kind) {
+    const choice = state.bellChoice && state.bellChoice[kind];
+    const item = choice && choice !== "builtin" ? findCustom(choice) : null;
+    if (!item) { ring(kind); return kind === "lunch" ? 3400 : kind === "end" ? 2200 : 1600; }
+    playCustom(item);
+    const d = bellAudio.duration;
+    return isFinite(d) && d > 0 ? Math.min(d * 1000 + 300, 60000) : 5000;
+  }
+  function manualBell(kind) {
+    ensureAudio().then(function () { playBell(kind); });
+  }
+  function manualCustom(id) {
+    const item = findCustom(id);
+    if (item) playCustom(item);
+  }
+
+  function bellsHTML() {
+    const builtin = BUILTIN.map(function (b) {
+      const choice = state.bellChoice[b.kind];
+      const item = choice && choice !== "builtin" ? findCustom(choice) : null;
+      return '<button class="big copper bellbtn" type="button" data-bell="' + b.kind + '">🔔 ' + b.name +
+        '<small>' + (item ? escapeHTML(item.name) : "เสียงในตัว") + "</small></button>";
+    }).join("");
+    const custom = customSounds.map(function (item) {
+      return '<div class="custombell"><button class="big green bellbtn" type="button" data-custom="' + item.id + '">🔔 ' +
+        escapeHTML(item.name) + '<small>เสียงที่เพิ่มเอง</small></button>' +
+        '<button class="small" type="button" data-delsound="' + item.id + '">ลบ</button></div>';
+    }).join("");
+    return '<div class="card grid" id="bells-card"><h2>กดเพื่อเล่นเสียงระฆัง</h2>' +
+      '<div class="bellgrid">' + builtin + "</div>" +
+      (custom ? '<p class="kicker">เสียงที่เพิ่มเอง</p><div class="bellgrid">' + custom + "</div>" : "") +
+      '<label class="filebtn">➕ เพิ่มไฟล์เสียงระฆังจากเครื่อง<input id="bell-file" type="file" accept="audio/*" multiple></label>' +
+      '<p class="muted">ไฟล์ที่เพิ่มจะถูกเก็บไว้ใน iPad เครื่องนี้ และใช้ได้แม้เปิดหน้าใหม่ เลือกไฟล์เสียงที่จะใช้กับระฆังอัตโนมัติได้ในแท็บตั้งค่า</p>' +
+      (bellNote ? '<p class="banner">' + escapeHTML(bellNote) + "</p>" : "") + "</div>";
+  }
+  function renderBells() {
+    const holder = document.getElementById("bells-holder");
+    if (!holder) return;
+    holder.innerHTML = bellsHTML();
+    const file = document.getElementById("bell-file");
+    if (file) file.onchange = function () { addSoundFiles(file.files); file.value = ""; };
+  }
+
   function ring(kind) {
     if (!audioCtx) return;
     const now = audioCtx.currentTime + 0.05;
@@ -201,8 +362,7 @@
   function playSounds(list, index) {
     if (!list || index >= list.length) { duck(false); return; }
     duck(true);
-    ring(list[index]);
-    const wait = list[index] === "lunch" ? 3400 : list[index] === "end" ? 2200 : 1600;
+    const wait = playBell(list[index]);
     setTimeout(function () { playSounds(list, index + 1); }, wait);
   }
   function duck(on) {
@@ -306,8 +466,14 @@
       ? Math.floor(remain / 3600) + ":" + pad(Math.floor(remain / 60) % 60) + ":" + pad(remain % 60)
       : pad(Math.floor(remain / 60)) + ":" + pad(remain % 60)) : "--:--";
     const html = homeHTML(now, period, cue, count);
-    if (!existing) { root.innerHTML = html; bindHome(); }
-    else existing.innerHTML = html.replace(/^<div data-live>/, "").replace(/<\/div>$/, "");
+    if (!existing) { root.innerHTML = html; bindHome(); renderBells(); }
+    else {
+      /* อัปเดตเฉพาะส่วนที่อยู่ในกรอบ data-live (ส่วนปุ่มเสียงระฆังด้านล่างไม่ถูกวาดใหม่) */
+      const box = document.createElement("div");
+      box.innerHTML = html;
+      const fresh = box.querySelector("[data-live]");
+      existing.innerHTML = fresh ? fresh.innerHTML : html;
+    }
   }
   function homeHTML(now, period, cue, count) {
     const list = periods(now.getDay()).map(function (p) {
@@ -324,10 +490,9 @@
       '<div class="card"><p class="kicker">ระฆังถัดไป</p><p class="count">' + count + "</p><p>" + (cue ? escapeHTML(cue.detail) : "ไม่มีระฆังถัดไป") + "</p></div>" +
       '<button class="big good" type="button" data-act="arm"' + (armed ? " disabled" : "") + ">เริ่มระบบระฆัง</button>" +
       '<button class="big stop" type="button" data-act="disarm"' + (armed ? "" : " disabled") + ">หยุดระบบระฆัง</button>" +
-      '<div class="row"><button class="mid copper" type="button" data-ring="end">เลิกคาบ</button>' +
-      '<button class="mid copper" type="button" data-ring="start">เริ่มคาบ</button>' +
-      '<button class="mid copper" type="button" data-ring="lunch">พักกลางวัน</button></div></div>' +
-      '<div><h2>ตารางวันนี้</h2>' + (list || '<p class="muted">วันนี้ยังไม่มีคาบ</p>') + "</div></div></div>";
+      '</div>' +
+      '<div><h2>ตารางวันนี้</h2>' + (list || '<p class="muted">วันนี้ยังไม่มีคาบ</p>') + "</div></div></div>" +
+      '<div id="bells-holder"></div>';
   }
   function bindHome() {
     document.getElementById("app").onclick = function (event) {
@@ -335,7 +500,14 @@
       const ringKind = event.target.getAttribute("data-ring");
       if (act === "arm") arm();
       if (act === "disarm") disarm();
-      if (ringKind) { if (!audioCtx) arm().then(function () { ring(ringKind); }); else ring(ringKind); }
+      const bellBtn = event.target.closest ? event.target.closest("[data-bell]") : null;
+      const bellKind = bellBtn ? bellBtn.getAttribute("data-bell") : null;
+      const customBtn = event.target.closest ? event.target.closest("[data-custom]") : null;
+      const delBtn = event.target.closest ? event.target.closest("[data-delsound]") : null;
+      if (ringKind) manualBell(ringKind);
+      if (bellKind) manualBell(bellKind);
+      if (customBtn) manualCustom(customBtn.getAttribute("data-custom"));
+      if (delBtn && confirm("ลบเสียงนี้หรือไม่")) removeCustomSound(delBtn.getAttribute("data-delsound"));
     };
   }
   function escapeHTML(text) {
@@ -393,6 +565,18 @@
       return '<label class="switch"><span>วัน' + d.name + '</span><input type="checkbox" data-music-day="' + d.id + '"' + (on ? " checked" : "") + "></label>";
     }).join("");
     return '<div class="grid"><div class="banner">หน้าเว็บดังไม่ได้เมื่อล็อกหน้าจอ หรือเมื่อสลับไปแอปอื่น ต้องเปิดหน้านี้ค้างไว้ และตั้งล็อกอัตโนมัติเป็นไม่เลยถ้าปุ่มล็อกหน้าจอใช้ไม่ได้</div>' +
+      "<h2>เสียงระฆังอัตโนมัติ</h2><p class=\"muted\">เลือกเสียงในตัว หรือไฟล์เสียงที่เพิ่มเอง สำหรับระฆังแต่ละแบบ</p>" +
+      BUILTIN.map(function (b) {
+        const opts = ['<option value="builtin"' + (state.bellChoice[b.kind] === "builtin" ? " selected" : "") + ">เสียงในตัว</option>"].concat(
+          customSounds.map(function (item) {
+            return '<option value="' + item.id + '"' + (state.bellChoice[b.kind] === item.id ? " selected" : "") + ">" + escapeHTML(item.name) + "</option>";
+          })).join("");
+        return '<label class="switch"><span>ระฆัง' + b.name + '</span><select data-bell-choice="' + b.kind + '">' + opts + "</select></label>";
+      }).join("") +
+      '<label class="filebtn">➕ เพิ่มไฟล์เสียงระฆังจากเครื่อง<input id="bell-file-settings" type="file" accept="audio/*" multiple></label>' +
+      (customSounds.length ? customSounds.map(function (item) {
+        return '<div class="track"><span>' + escapeHTML(item.name) + '</span><span><button class="mid green playbtn" type="button" data-preview="' + item.id + '">เล่น</button> <button class="small" type="button" data-delsound2="' + item.id + '">ลบ</button></span></div>';
+      }).join("") : '<p class="muted">ยังไม่มีไฟล์เสียงที่เพิ่มเอง</p>') +
       "<h2>เพลงอัตโนมัติช่วงพัก</h2><p class=\"muted\">เปิดทีละวัน เพลงจะเริ่ม 8 วินาทีหลังระฆังพักหรือพักกลางวัน แล้วค่อยๆ เบาลงและหยุด 15 วินาทีก่อนระฆังเริ่มคาบ</p>" +
       toggles +
       '<p class="muted">ถ้าเปิดไฟล์นี้จากแอปไฟล์โดยตรง การเพิ่มไปที่หน้าจอโฮมและโหมดออฟไลน์จะใช้ไม่ได้ ต้องเปิดผ่านที่อยู่เว็บ จึงจะเพิ่มไปที่หน้าจอโฮมได้</p></div>';
@@ -428,6 +612,17 @@
         save();
       };
     });
+    root.querySelectorAll("[data-bell-choice]").forEach(function (sel) {
+      sel.onchange = function () { state.bellChoice[sel.getAttribute("data-bell-choice")] = sel.value; save(); };
+    });
+    root.querySelectorAll("[data-preview]").forEach(function (btn) {
+      btn.onclick = function () { manualCustom(btn.getAttribute("data-preview")); };
+    });
+    root.querySelectorAll("[data-delsound2]").forEach(function (btn) {
+      btn.onclick = function () { if (confirm("ลบเสียงนี้หรือไม่")) removeCustomSound(btn.getAttribute("data-delsound2")); };
+    });
+    const bellFile = document.getElementById("bell-file-settings");
+    if (bellFile) bellFile.onchange = function () { addSoundFiles(bellFile.files); bellFile.value = ""; };
     const file = document.getElementById("m-file");
     if (file) file.onchange = function () {
       Array.prototype.forEach.call(file.files, function (item) {
@@ -459,6 +654,28 @@
   if ("serviceWorker" in navigator && (location.protocol === "https:" || location.hostname === "localhost")) {
     navigator.serviceWorker.register("./sw.js").catch(function () {});
   }
+  /* ปลดล็อกเสียงเมื่อแตะหน้าจอครั้งแรก (iPad Safari ต้องมีการแตะก่อนจึงจะเล่นเสียงได้) */
+  let unlocked = false;
+  function firstTapUnlock() {
+    if (unlocked) return;
+    ensureAudio().then(function () {
+      if (!audioCtx) return;
+      try {
+        const buffer = audioCtx.createBuffer(1, 1, 22050);
+        const source = audioCtx.createBufferSource();
+        source.buffer = buffer;
+        source.connect(audioCtx.destination);
+        source.start();
+      } catch (error) {}
+      unlocked = audioCtx.state === "running";
+    });
+    try { bellAudio.play().catch(function () {}); } catch (error) {}
+  }
+  ["touchend", "pointerdown", "click"].forEach(function (name) {
+    document.addEventListener(name, firstTapUnlock, { passive: true, capture: true });
+  });
+
+  loadCustomSounds().then(function () { render(); renderBells(); });
   render();
   setInterval(tick, 500);
 })();

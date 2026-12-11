@@ -135,3 +135,13 @@ input[type="time"], input[type="text"], select {
 .track { display: flex; justify-content: space-between; gap: 8px; align-items: center; padding: 8px 0; border-bottom: 1px solid var(--line); }
 button.small { min-height: 44px; padding: 0 12px; background: var(--danger); color: white; font-weight: 700; }
 status, .pill { font-weight: 800; font-size: 22px; }
+
+.bellgrid { display: grid; gap: 12px; grid-template-columns: repeat(auto-fit, minmax(220px, 1fr)); }
+button.bellbtn { min-height: 110px; font-size: 28px; margin: 0; display: flex; flex-direction: column; align-items: center; justify-content: center; gap: 4px; }
+button.bellbtn small { font-size: 16px; font-weight: 600; opacity: 0.85; }
+.custombell { display: grid; grid-template-columns: 1fr auto; gap: 8px; align-items: stretch; }
+.custombell button.small { min-width: 64px; }
+label.filebtn { display: block; text-align: center; background: var(--ink); color: white; font-size: 22px; font-weight: 700; padding: 18px; border-radius: 16px; cursor: pointer; }
+label.filebtn input[type="file"] { display: block; margin: 10px auto 0; color: white; font-size: 16px; max-width: 100%; }
+button.playbtn { width: auto; padding: 0 18px; min-height: 44px; }
+#bells-holder { margin-top: 14px; }
